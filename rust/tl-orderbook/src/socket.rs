@@ -149,8 +149,9 @@ impl SessionManager {
         if self.sessions.len() >= self.max {
             return Err(Error::TooManySessions);
         }
+        let next = self.next.checked_add(1).ok_or(Error::TooManySessions)?;
         let id = SessionId(self.next);
-        self.next = self.next.saturating_add(1);
+        self.next = next;
         let ip: String = ip.chars().take(64).collect();
         self.sessions.insert(
             id,
@@ -252,8 +253,14 @@ impl Server {
     }
 
     fn collect_events(&mut self) {
-        for e in self.books.take_events() {
-            if self.order_log.len() >= self.limits.order_log_cap {
+        let cap = self.limits.order_log_cap;
+        let evs = self.books.take_events();
+        if cap == 0 {
+            self.order_log.clear();
+            return;
+        }
+        for e in evs {
+            while self.order_log.len() >= cap {
                 self.order_log.pop_front();
             }
             self.order_log.push_back(e);
@@ -314,8 +321,9 @@ impl Server {
         now: u64,
     ) -> Result<Order, Error> {
         validate(raw, &self.limits)?;
+        let next = self.next_order.checked_add(1).ok_or(Error::BookFull)?;
         let id = OrderId(self.next_order);
-        self.next_order = self.next_order.saturating_add(1);
+        self.next_order = next;
         Ok(Order {
             id,
             session,
@@ -464,32 +472,33 @@ impl Server {
                 let (d, e) = relay(to);
                 self.push(d, e);
             }
-            SwapAction::Settle { txid } => {
-                let counter = match self.swaps.remove(&trade_id) {
-                    Some(st) => {
-                        if from == st.buyer {
-                            st.seller
-                        } else {
-                            st.buyer
-                        }
-                    }
-                    None => return,
-                };
-                let (d, e) = relay(counter);
-                self.push(d, e);
-                match self.books.complete(trade_id, txid, now) {
-                    Err(e) => self.error_to(from, &e),
-                    Ok(c) => {
-                        self.collect_events();
-                        self.push(Dest::All, ServerEvent::UpdateOrdersRequest);
-                        if let Some(rem) = c.resubmit {
-                            self.resubmit(rem, now);
-                        }
-                        self.send_placed_orders(c.trade.info.maker);
-                        self.send_placed_orders(c.trade.info.taker);
-                    }
+            SwapAction::Settle { txid } => match self.books.complete(trade_id, txid, now) {
+                Err(e) => {
+                    self.swaps.remove(&trade_id);
+                    self.error_to(from, &e);
                 }
-            }
+                Ok(c) => {
+                    let counter = match self.swaps.remove(&trade_id) {
+                        Some(st) => {
+                            if from == st.buyer {
+                                st.seller
+                            } else {
+                                st.buyer
+                            }
+                        }
+                        None => return,
+                    };
+                    let (d, e) = relay(counter);
+                    self.push(d, e);
+                    self.collect_events();
+                    self.push(Dest::All, ServerEvent::UpdateOrdersRequest);
+                    if let Some(rem) = c.resubmit {
+                        self.resubmit(rem, now);
+                    }
+                    self.send_placed_orders(c.trade.info.maker);
+                    self.send_placed_orders(c.trade.info.taker);
+                }
+            },
             SwapAction::Terminated { by, reason } => {
                 let counter = match self.swaps.remove(&trade_id) {
                     Some(st) => {
@@ -511,18 +520,17 @@ impl Server {
     /// Abort a swap in the book and tell the taker why. The maker's order is
     /// unlocked and stays on the book.
     fn end_unsettled(&mut self, trade_id: TradeId, reason: Reason, text: &str, now: u64) {
-        match self.books.abort(trade_id, reason, now) {
-            Ok(a) => {
-                self.collect_events();
+        if let Ok(a) = self.books.abort(trade_id, reason, now) {
+            self.collect_events();
+            if self.sessions.contains(a.taker.session) {
                 self.push(
                     Dest::Session(a.taker.session),
                     ServerEvent::OrderError(text.to_string()),
                 );
-                self.push(Dest::All, ServerEvent::UpdateOrdersRequest);
-                self.send_placed_orders(a.maker_session);
-                self.send_placed_orders(a.taker.session);
             }
-            Err(e) => self.push(Dest::All, ServerEvent::OrderError(e.to_string())),
+            self.push(Dest::All, ServerEvent::UpdateOrdersRequest);
+            self.send_placed_orders(a.maker_session);
+            self.send_placed_orders(a.taker.session);
         }
     }
 

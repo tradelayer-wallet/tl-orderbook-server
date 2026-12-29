@@ -122,6 +122,26 @@ impl MarketKey {
         }
     }
 
+    /// True if two market keys refer to the same market (spot pairs are unordered).
+    pub fn same_market(&self, other: &MarketKey) -> bool {
+        match (self, other) {
+            (
+                MarketKey::Spot {
+                    id_desired: a1,
+                    id_for_sale: b1,
+                },
+                MarketKey::Spot {
+                    id_desired: a2,
+                    id_for_sale: b2,
+                },
+            ) => (a1 == a2 && b1 == b2) || (a1 == b2 && b1 == a2),
+            (MarketKey::Futures { contract_id: c1 }, MarketKey::Futures { contract_id: c2 }) => {
+                c1 == c2
+            }
+            _ => false,
+        }
+    }
+
     /// Legacy `orderbookName` (log file stem).
     pub fn name(&self) -> String {
         match self {
@@ -217,10 +237,31 @@ pub fn build_trade(taker: &Order, maker: &Order, min: Amount) -> Result<BuiltTra
         (Action::Sell, Action::Buy) => (maker, taker),
         _ => return Err(Error::Mismatch),
     };
+    let compatible = match (&taker.props, &maker.props) {
+        (Props::Spot(t), Props::Spot(m)) => {
+            t.id_desired != t.id_for_sale
+                && t.id_desired == m.id_for_sale
+                && t.id_for_sale == m.id_desired
+        }
+        (Props::Futures(t), Props::Futures(m)) => t.contract_id == m.contract_id,
+        _ => false,
+    };
+    if !compatible {
+        return Err(Error::Mismatch);
+    }
+    if buy.props.price() < sell.props.price() {
+        return Err(Error::Mismatch);
+    }
     let t_amt = taker.props.amount();
     let m_amt = maker.props.amount();
     let fill = t_amt.min_of(m_amt);
+    if fill.is_zero() {
+        return Err(Error::ZeroAmount);
+    }
     let price = maker.props.price();
+    if price.is_zero() {
+        return Err(Error::ZeroPrice);
+    }
 
     let t_rem = t_amt.checked_sub(fill).unwrap_or(Amount::ZERO);
     let m_rem = m_amt.checked_sub(fill).unwrap_or(Amount::ZERO);
@@ -247,12 +288,18 @@ pub fn build_trade(taker: &Order, maker: &Order, min: Amount) -> Result<BuiltTra
             leverage: f.leverage,
             collateral: f.collateral,
         },
-        Props::Spot(s) => TradeProps::Spot {
-            prop_id_desired: s.id_desired,
-            prop_id_for_sale: s.id_for_sale,
-            amount_desired: fill,
-            amount_for_sale: notional(fill, price)?,
-        },
+        Props::Spot(s) => {
+            let amount_for_sale = notional(fill, price)?;
+            if amount_for_sale.is_zero() {
+                return Err(Error::BelowMinimum);
+            }
+            TradeProps::Spot {
+                prop_id_desired: s.id_desired,
+                prop_id_for_sale: s.id_for_sale,
+                amount_desired: fill,
+                amount_for_sale,
+            }
+        }
     };
     let info = TradeInfo {
         kind: taker.props.kind(),
@@ -285,6 +332,7 @@ struct Pending {
     trade_id: TradeId,
     taker: Order,
     maker_id: OrderId,
+    maker_seq: u64,
     built: BuiltTrade,
     created_at: u64,
 }
@@ -402,11 +450,26 @@ impl Orderbook {
         orders: Vec<Order>,
     ) -> Result<Orderbook, Error> {
         let mut book = Orderbook::new(key, limits);
+        let mut seen_ids = BTreeSet::new();
         for o in &orders {
             if !book.key.compatible(&o.props) {
                 return Err(Error::Mismatch);
             }
             if !matches!(o.state, OrderState::Open | OrderState::LockedInSwap) {
+                return Err(Error::IllegalTransition);
+            }
+            if o.props.amount().is_zero() {
+                return Err(Error::ZeroAmount);
+            }
+            if o.props.price().is_zero() {
+                return Err(Error::ZeroPrice);
+            }
+            if let Props::Spot(s) = &o.props {
+                if s.id_desired == s.id_for_sale {
+                    return Err(Error::SameAssetPair);
+                }
+            }
+            if !seen_ids.insert(o.id) {
                 return Err(Error::IllegalTransition);
             }
         }
@@ -659,6 +722,20 @@ impl Orderbook {
         if !self.check_compatible(order) {
             return Err(Error::Mismatch);
         }
+        if order.props.amount().is_zero() {
+            return Err(Error::ZeroAmount);
+        }
+        if order.props.price().is_zero() {
+            return Err(Error::ZeroPrice);
+        }
+        if let Props::Spot(s) = &order.props {
+            if s.id_desired == s.id_for_sale {
+                return Err(Error::SameAssetPair);
+            }
+        }
+        if self.contains(order.id) {
+            return Err(Error::IllegalTransition);
+        }
         match self.find_seq(order)? {
             None => {
                 if self.side_depth(order.action) >= self.limits.max_side_depth {
@@ -682,6 +759,9 @@ impl Orderbook {
                     }
                     return Ok(SubmitOutcome::Skipped);
                 }
+                if self.has_trade(trade_id) {
+                    return Err(Error::IllegalTransition);
+                }
                 let maker = self.orders.get(&seq).ok_or(Error::IllegalTransition)?;
                 let built = build_trade(order, maker, self.limits.min_amount)?;
                 let maker_id = maker.id;
@@ -703,6 +783,7 @@ impl Orderbook {
                     trade_id,
                     taker: order.clone(),
                     maker_id,
+                    maker_seq: seq,
                     built,
                     created_at: now,
                 });
@@ -721,12 +802,16 @@ impl Orderbook {
         let pn = self
             .pending_of(trade_id)
             .ok_or(Error::UnknownTrade(trade_id))?;
-        let maker_id = self
+        let (maker_id, mseq) = self
             .pending
             .get(&pn)
-            .map(|p| p.maker_id)
+            .map(|p| (p.maker_id, p.maker_seq))
             .ok_or(Error::UnknownTrade(trade_id))?;
-        let mseq = self.seq_of(maker_id).ok_or(Error::NotFound(maker_id))?;
+        match self.orders.get(&mseq) {
+            Some(m) if m.id == maker_id && m.state == OrderState::LockedInSwap => {}
+            Some(m) if m.id == maker_id => return Err(Error::IllegalTransition),
+            _ => return Err(Error::NotFound(maker_id)),
+        }
         let p = self.take_pending(pn).ok_or(Error::UnknownTrade(trade_id))?;
         let built = p.built;
 
@@ -789,11 +874,9 @@ impl Orderbook {
             .ok_or(Error::UnknownTrade(trade_id))?;
         let p = self.take_pending(pn).ok_or(Error::UnknownTrade(trade_id))?;
         let mut maker_session = SessionId(0);
-        if let Some(mseq) = self.seq_of(p.maker_id) {
-            if let Some(m) = self.orders.get(&mseq) {
-                maker_session = m.session;
-            }
-            self.mutate(mseq, |m, ev| {
+        if let Some(m) = self.orders.get(&p.maker_seq).filter(|m| m.id == p.maker_id) {
+            maker_session = m.session;
+            self.mutate(p.maker_seq, |m, ev| {
                 m.transition(OrderState::Open, reason, now, ev)
             })?;
         }
@@ -811,7 +894,7 @@ impl Orderbook {
     pub fn expired(&self, now: u64, timeout_ms: u64) -> Vec<TradeId> {
         self.pending
             .values()
-            .filter(|p| now.saturating_sub(p.created_at) >= timeout_ms)
+            .filter(|p| now >= p.created_at && now - p.created_at >= timeout_ms)
             .map(|p| p.trade_id)
             .collect()
     }
