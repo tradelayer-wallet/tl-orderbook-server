@@ -639,3 +639,290 @@ fn d7_a_locked_order_cannot_be_cancelled_mid_swap() {
         "swap still settled"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Security audit regressions (OB-1 through OB-5)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sec_ob1_zero_notional_spot_order_and_fill_are_rejected() {
+    let mut srv = server();
+    let (maker, taker) = (conn(&mut srv), conn(&mut srv));
+
+    // Order itself has positive amount >= min_amount (0.001) and positive price (0.0004),
+    // but notional(0.001, 0.0004) rounds to 0.000000.
+    let out = place(&mut srv, maker, sell(1, "0.0004", "0.001"), 1);
+    assert_eq!(
+        errors_for(&out, maker),
+        vec![Error::BelowMinimum.to_string()]
+    );
+
+    // Both orders individually have non-zero notional:
+    //   maker sells 1000 @ 0.0004 (notional = 0.4 > 0)
+    //   taker buys 0.001 @ 1.0    (notional = 0.001 > 0)
+    // Yet filling 0.001 at maker's price 0.0004 would produce amount_for_sale = 0.000000!
+    let out_m = place(&mut srv, maker, sell(1, "0.0004", "1000"), 2);
+    assert!(errors_for(&out_m, maker).is_empty());
+    let out_t = place(&mut srv, taker, buy(2, "1", "0.001"), 3);
+    assert_eq!(
+        errors_for(&out_t, taker),
+        vec![Error::BelowMinimum.to_string()]
+    );
+    assert_eq!(srv.pending_swaps(), 0);
+    assert_eq!(order_in(&srv, 1).unwrap().state, OrderState::Open);
+}
+
+#[test]
+fn sec_ob2_empty_books_are_reclaimed_and_duplicate_books_rejected() {
+    let mut srv = Server::new(Limits {
+        max_books: 2,
+        ..Limits::default()
+    });
+    let a = conn(&mut srv);
+
+    // Attacker creates 2 junk futures markets and immediately cancels both orders.
+    for cid in [101u32, 102u32] {
+        let mut raw = future(Action::Sell, 1, "10", "1", "2");
+        if let Props::Futures(ref mut f) = raw.props {
+            f.contract_id = cid;
+        }
+        let out = place(&mut srv, a, raw, 1);
+        let id = out
+            .iter()
+            .find_map(|o| match o.event {
+                ServerEvent::OrderSaved(Some(id)) => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        send(&mut srv, a, ClientEvent::CloseOrder(id), 2);
+    }
+    assert_eq!(srv.books().books().len(), 2);
+
+    // A legitimate third market must succeed by reclaiming an idle empty book.
+    let out = place(&mut srv, a, sell(1, "2", "1"), 3);
+    assert!(errors_for(&out, a).is_empty());
+    assert_eq!(srv.books().books().len(), 2);
+
+    // Duplicate book registration in OrderbookManager is refused.
+    let mut mgr = OrderbookManager::new(Limits::default());
+    let b1 = Orderbook::new(
+        MarketKey::Spot {
+            id_desired: 1,
+            id_for_sale: 2,
+        },
+        Limits::default(),
+    );
+    let b2 = Orderbook::new(
+        MarketKey::Spot {
+            id_desired: 2,
+            id_for_sale: 1,
+        },
+        Limits::default(),
+    );
+    mgr.insert_book(b1).unwrap();
+    assert_eq!(mgr.insert_book(b2), Err(Error::Mismatch));
+}
+
+#[test]
+fn sec_ob2_reclaiming_empty_book_preserves_pending_trade_routing() {
+    let mut srv = Server::new(Limits {
+        max_books: 2,
+        ..Limits::default()
+    });
+    let (m, t) = (conn(&mut srv), conn(&mut srv));
+
+    // Book 0: created then emptied (cancel)
+    let mut junk = future(Action::Sell, 1, "10", "1", "2");
+    if let Props::Futures(ref mut f) = junk.props {
+        f.contract_id = 777;
+    }
+    let out = place(&mut srv, m, junk, 1);
+    let junk_id = out
+        .iter()
+        .find_map(|o| match o.event {
+            ServerEvent::OrderSaved(Some(id)) => Some(id),
+            _ => None,
+        })
+        .unwrap();
+    send(&mut srv, m, ClientEvent::CloseOrder(junk_id), 2);
+
+    // Book 1: active swap in flight
+    let trade_id = open_trade(&mut srv, m, t, "2", "1", "1");
+
+    // Creating a new book evicts book 0 and shifts book 1 -> index 0;
+    // the in-flight swap on book 1 must still settle cleanly.
+    let mut third = future(Action::Sell, 3, "20", "1", "2");
+    if let Props::Futures(ref mut f) = third.props {
+        f.contract_id = 888;
+    }
+    let out = place(&mut srv, m, third, 3);
+    assert!(errors_for(&out, m).is_empty());
+
+    run_all_steps(&mut srv, trade_id, t, m, 4);
+    assert_eq!(srv.pending_swaps(), 0);
+    assert_eq!(srv.books().pending_swaps(), 0);
+}
+
+#[test]
+fn sec_ob3_duplicate_order_id_trade_id_and_mismatched_build_trade_rejected() {
+    let key = MarketKey::Spot {
+        id_desired: 1,
+        id_for_sale: 2,
+    };
+    let mk_order = |id: u64, sess: u64, raw: RawOrder, state: OrderState| Order {
+        id: OrderId(id),
+        session: SessionId(sess),
+        keypair: raw.keypair,
+        action: raw.action,
+        market_name: raw.market_name,
+        timestamp: 0,
+        props: raw.props,
+        state,
+    };
+
+    // Duplicate OrderId rejected in with_orders
+    let dup = vec![
+        mk_order(1, 1, sell(1, "2", "1"), OrderState::Open),
+        mk_order(1, 2, sell(2, "3", "1"), OrderState::Open),
+    ];
+    assert_eq!(
+        Orderbook::with_orders(key, Limits::default(), dup).unwrap_err(),
+        Error::IllegalTransition
+    );
+
+    // Duplicate OrderId and duplicate active TradeId rejected in submit
+    let mut book = Orderbook::new(key, Limits::default());
+    book.submit(
+        mk_order(1, 1, sell(1, "2", "1"), OrderState::New),
+        false,
+        TradeId(1),
+        0,
+    )
+    .unwrap();
+    assert_eq!(
+        book.submit(
+            mk_order(1, 2, sell(2, "3", "1"), OrderState::New),
+            false,
+            TradeId(2),
+            0
+        ),
+        Err(Error::IllegalTransition)
+    );
+    book.submit(
+        mk_order(2, 3, sell(3, "2.5", "1"), OrderState::New),
+        false,
+        TradeId(2),
+        0,
+    )
+    .unwrap();
+    book.submit(
+        mk_order(3, 4, buy(4, "2", "1"), OrderState::New),
+        false,
+        TradeId(99),
+        0,
+    )
+    .unwrap();
+    // Reusing active TradeId(99) is rejected without locking order 2
+    assert_eq!(
+        book.submit(
+            mk_order(4, 5, buy(5, "2.5", "1"), OrderState::New),
+            false,
+            TradeId(99),
+            0
+        ),
+        Err(Error::IllegalTransition)
+    );
+    assert_eq!(
+        book.orders().find(|o| o.id == OrderId(2)).unwrap().state,
+        OrderState::Open
+    );
+
+    // build_trade rejects mismatched market kind and non-crossing prices
+    let spot_sell = mk_order(10, 1, sell(1, "2", "1"), OrderState::Open);
+    let fut_buy = mk_order(
+        11,
+        2,
+        future(Action::Buy, 2, "2", "1", "2"),
+        OrderState::New,
+    );
+    assert_eq!(
+        build_trade(&fut_buy, &spot_sell, Limits::default().min_amount),
+        Err(Error::Mismatch)
+    );
+    let low_buy = mk_order(12, 2, buy(2, "1.5", "1"), OrderState::New);
+    assert_eq!(
+        build_trade(&low_buy, &spot_sell, Limits::default().min_amount),
+        Err(Error::Mismatch)
+    );
+}
+
+#[test]
+fn sec_ob5_open_order_respects_session_cap_zero_log_cap_and_sec1_pubkey() {
+    // 1. OrderbookManager::submit enforces max_orders_per_session for Open orders too
+    let limits = Limits {
+        max_orders_per_session: 1,
+        ..Limits::default()
+    };
+    let mut mgr = OrderbookManager::new(limits);
+    let mk = |id: u64, price: &str, state: OrderState| {
+        let raw = sell(1, price, "1");
+        Order {
+            id: OrderId(id),
+            session: SessionId(1),
+            keypair: raw.keypair,
+            action: raw.action,
+            market_name: raw.market_name,
+            timestamp: 0,
+            props: raw.props,
+            state,
+        }
+    };
+    mgr.submit(mk(1, "2", OrderState::New), false, 0).unwrap();
+    assert_eq!(
+        mgr.submit(mk(2, "3", OrderState::Open), false, 1),
+        Err(Error::SessionOrderLimit)
+    );
+
+    // 2. order_log_cap == 0 stores zero events
+    let mut srv = Server::new(Limits {
+        order_log_cap: 0,
+        ..Limits::default()
+    });
+    let a = conn(&mut srv);
+    place(&mut srv, a, sell(1, "2", "1"), 1);
+    assert!(srv.order_log().is_empty());
+
+    // 3. Invalid SEC1 pubkey prefix rejected
+    let mut bad = sell(1, "2", "1");
+    bad.keypair.pubkey = format!("ff{:064x}", 1u64);
+    let out = place(&mut srv, a, bad, 2);
+    assert_eq!(
+        errors_for(&out, a),
+        vec![Error::BadKeypair("pubkey must have valid SEC1 prefix (02/03/04)").to_string()]
+    );
+
+    // 4. Clock skew with timeout_ms == 0 does not falsely expire future trades
+    let mut book = Orderbook::new(
+        MarketKey::Spot {
+            id_desired: 1,
+            id_for_sale: 2,
+        },
+        Limits::default(),
+    );
+    let mk_s = |id: u64, s: u64, raw: RawOrder| Order {
+        id: OrderId(id),
+        session: SessionId(s),
+        keypair: raw.keypair,
+        action: raw.action,
+        market_name: raw.market_name,
+        timestamp: 0,
+        props: raw.props,
+        state: OrderState::New,
+    };
+    book.submit(mk_s(1, 1, sell(1, "2", "1")), false, TradeId(1), 100)
+        .unwrap();
+    book.submit(mk_s(2, 2, buy(2, "2", "1")), false, TradeId(1), 100)
+        .unwrap();
+    assert!(book.expired(50, 0).is_empty());
+    assert_eq!(book.expired(100, 0), vec![TradeId(1)]);
+}

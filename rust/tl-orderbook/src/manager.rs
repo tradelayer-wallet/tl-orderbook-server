@@ -44,9 +44,32 @@ impl OrderbookManager {
         self.trades.len()
     }
 
+    /// Evict one completely idle book (no resting orders, no pending swaps,
+    /// and no trade history) so empty abandoned markets cannot permanently
+    /// exhaust `Limits::max_books`.
+    fn reclaim_empty_book(&mut self) -> bool {
+        let Some(evict) = self
+            .books
+            .iter()
+            .position(|b| b.is_empty() && b.pending_count() == 0 && b.history().is_empty())
+        else {
+            return false;
+        };
+        self.books.remove(evict);
+        for book_idx in self.trades.values_mut() {
+            if *book_idx > evict {
+                *book_idx -= 1;
+            }
+        }
+        true
+    }
+
     /// Register an already-built book (restore / fixtures).
     pub fn insert_book(&mut self, book: Orderbook) -> Result<(), Error> {
-        if self.books.len() >= self.limits.max_books {
+        if self.books.iter().any(|b| b.key().same_market(book.key())) {
+            return Err(Error::Mismatch);
+        }
+        if self.books.len() >= self.limits.max_books && !self.reclaim_empty_book() {
             return Err(Error::TooManyBooks);
         }
         self.books.push(book);
@@ -72,24 +95,40 @@ impl OrderbookManager {
     /// Legacy `OrderbookManager.addOrder`: route to the compatible book,
     /// creating it for the first order of a market.
     ///
-    /// A `New` order is also subject to the per-session order cap (a
-    /// remainder re-entering the book is not counted twice).
+    /// Both `New` orders and re-entering remainders (`Open`, whose pending slot
+    /// was already released on `complete`) are subject to the per-session cap.
     pub fn submit(
         &mut self,
-        order: Order,
+        mut order: Order,
         no_trades: bool,
         now: u64,
     ) -> Result<SubmitOutcome, Error> {
-        if order.state == OrderState::New
+        if matches!(order.state, OrderState::New | OrderState::Open)
             && self.session_load(order.session) >= self.limits.max_orders_per_session
         {
+            if order.state == OrderState::Open {
+                let _ = order.transition(
+                    OrderState::Cancelled,
+                    Reason::SwapTerminated,
+                    now,
+                    &mut self.events,
+                );
+            }
             return Err(Error::SessionOrderLimit);
         }
         let existing = self.books.iter().position(|b| b.check_compatible(&order));
         let (idx, created) = match existing {
             Some(i) => (i, false),
             None => {
-                if self.books.len() >= self.limits.max_books {
+                if self.books.len() >= self.limits.max_books && !self.reclaim_empty_book() {
+                    if order.state == OrderState::Open {
+                        let _ = order.transition(
+                            OrderState::Cancelled,
+                            Reason::SwapTerminated,
+                            now,
+                            &mut self.events,
+                        );
+                    }
                     return Err(Error::TooManyBooks);
                 }
                 let key = MarketKey::from_props(&order.props);
@@ -97,12 +136,13 @@ impl OrderbookManager {
                 (self.books.len() - 1, true)
             }
         };
+        let next_trade = self.next_trade.checked_add(1).ok_or(Error::TooManySwaps)?;
         let trade_id = TradeId(self.next_trade);
         let res = self.books[idx].submit(order, no_trades, trade_id, now);
         self.drain_book_events(idx);
         match &res {
             Ok(SubmitOutcome::Matched(_)) => {
-                self.next_trade = self.next_trade.saturating_add(1);
+                self.next_trade = next_trade;
                 self.trades.insert(trade_id, idx);
             }
             Ok(_) => {}

@@ -74,6 +74,14 @@ fn validate_keypair(k: &Keypair) -> Result<(), Error> {
     if (l != 66 && l != 130) || !k.pubkey.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(Error::BadKeypair("pubkey must be 33 or 65 bytes of hex"));
     }
+    let prefix = &k.pubkey[..2];
+    let valid_prefix =
+        (l == 66 && (prefix == "02" || prefix == "03")) || (l == 130 && prefix == "04");
+    if !valid_prefix {
+        return Err(Error::BadKeypair(
+            "pubkey must have valid SEC1 prefix (02/03/04)",
+        ));
+    }
     Ok(())
 }
 
@@ -101,8 +109,12 @@ pub fn validate(raw: &RawOrder, limits: &Limits) -> Result<(), Error> {
     if raw.props.price().is_zero() {
         return Err(Error::ZeroPrice);
     }
-    // amount * price must stay in range so that every later fill can be built.
-    notional(amount, raw.props.price())?;
+    // amount * price must stay in range and remain non-zero after 6-decimal rounding
+    // so no spot order can produce a zero-payment fill.
+    let n = notional(amount, raw.props.price())?;
+    if n.is_zero() {
+        return Err(Error::BelowMinimum);
+    }
     match &raw.props {
         Props::Spot(p) => {
             if p.id_desired == p.id_for_sale {

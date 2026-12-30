@@ -100,6 +100,7 @@ pub struct SwapState {
     /// Highest step accepted so far (0 = none).
     pub last_step: u8,
     pub started_at: u64,
+    closed: bool,
 }
 
 fn is_txid(s: &str) -> bool {
@@ -114,7 +115,12 @@ impl SwapState {
             seller,
             last_step: 0,
             started_at: now,
+            closed: false,
         }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed || self.last_step >= LAST_STEP
     }
 
     pub fn involves(&self, s: SessionId) -> bool {
@@ -138,7 +144,7 @@ impl SwapState {
         msg: &SwapMsg,
         max_payload: usize,
     ) -> Result<SwapAction, Error> {
-        if msg.trade_id != self.trade_id {
+        if msg.trade_id != self.trade_id || self.is_closed() {
             return Err(Error::UnknownTrade(msg.trade_id));
         }
         if !self.involves(from) {
@@ -148,10 +154,13 @@ impl SwapState {
             return Err(Error::PayloadTooLarge);
         }
         match msg.kind {
-            SwapKind::Terminate => Ok(SwapAction::Terminated {
-                by: from,
-                reason: msg.payload.clone(),
-            }),
+            SwapKind::Terminate => {
+                self.closed = true;
+                Ok(SwapAction::Terminated {
+                    by: from,
+                    reason: msg.payload.clone(),
+                })
+            }
             SwapKind::Step(n) => {
                 if !(1..=LAST_STEP).contains(&n) {
                     return Err(Error::BadSwapEvent);
@@ -159,7 +168,7 @@ impl SwapState {
                 if self.sender_for(n) != from {
                     return Err(Error::WrongRole);
                 }
-                let expected = self.last_step + 1;
+                let expected = self.last_step.saturating_add(1);
                 if n != expected {
                     return Err(Error::StepOutOfOrder { expected, got: n });
                 }
@@ -168,6 +177,7 @@ impl SwapState {
                         return Err(Error::BadTxid);
                     }
                     self.last_step = n;
+                    self.closed = true;
                     return Ok(SwapAction::Settle {
                         txid: msg.payload.clone(),
                     });
@@ -354,6 +364,42 @@ mod tests {
         assert_eq!(
             s.on_message(B, &msg(SwapKind::Step(6), &"a".repeat(101)), 100),
             Err(Error::PayloadTooLarge)
+        );
+    }
+
+    #[test]
+    fn terminated_or_settled_swap_rejects_subsequent_messages() {
+        let mut s = state();
+        s.on_message(S, &msg(SwapKind::Step(1), "x"), 100).unwrap();
+        s.on_message(B, &msg(SwapKind::Terminate, "abort"), 100)
+            .unwrap();
+        assert!(s.is_closed());
+        assert_eq!(
+            s.on_message(B, &msg(SwapKind::Step(2), "x"), 100),
+            Err(Error::UnknownTrade(TradeId(7)))
+        );
+        assert_eq!(
+            s.on_message(S, &msg(SwapKind::Terminate, "again"), 100),
+            Err(Error::UnknownTrade(TradeId(7)))
+        );
+
+        let mut s2 = state();
+        for (from, n) in [(S, 1), (B, 2), (S, 3), (B, 4), (S, 5)] {
+            s2.on_message(from, &msg(SwapKind::Step(n), "x"), 100)
+                .unwrap();
+        }
+        s2.on_message(B, &msg(SwapKind::Step(6), TXID), 100)
+            .unwrap();
+        assert!(s2.is_closed());
+        assert_eq!(
+            s2.on_message(S, &msg(SwapKind::Terminate, "late"), 100),
+            Err(Error::UnknownTrade(TradeId(7)))
+        );
+        // saturating_add avoids u8 overflow panic even if last_step == u8::MAX
+        s2.last_step = u8::MAX;
+        assert_eq!(
+            s2.on_message(S, &msg(SwapKind::Step(1), "x"), 100),
+            Err(Error::UnknownTrade(TradeId(7)))
         );
     }
 }
